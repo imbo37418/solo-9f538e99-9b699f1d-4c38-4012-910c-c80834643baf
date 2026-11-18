@@ -30,6 +30,9 @@ services:
       RECEIVER_B_PORT: "9001"
       DB_PATH: /data/proxy.db            # 目标接收器持久化（重启保留）
       # UPSTREAM_PORT_COOLDOWN: "30"     # 上游端口冷却，须大于最大回包延迟
+      # QUARANTINE_MAX_MESSAGES: "16"    # 每个隔离会话暂存条数上限
+      # QUARANTINE_MAX_BYTES: "16384"    # 每个隔离会话暂存字节上限（16 KiB）
+      # QUARANTINE_TTL: "20"             # 单次隔离最长持续秒数
     ports:
       - "9000:9000/udp"                  # 遥测终端发往这里
       - "8080:8080"                      # 操作网页

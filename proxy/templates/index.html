@@ -42,6 +42,8 @@
   <div class="card"><div class="label">接收器 B</div><div class="big" style="font-size:1rem">{{ receivers["B"] }}</div></div>
   <div class="card"><div class="label">会话空闲超时</div><div class="big" style="font-size:1rem">{{ idle_timeout }} s</div></div>
   <div class="card"><div class="label">终端发送地址（UDP）</div><div class="big" style="font-size:1rem">本机 :{{ udp_listen_port }}</div></div>
+  <div class="card"><div class="label">隔离暂存 / 已放行 / 已丢弃</div>
+    <div class="big" style="font-size:1rem"><span id="q-held">0</span> / <span id="q-released">0</span> / <span id="q-discarded">0</span></div></div>
 </div>
 
 {% with messages = get_flashed_messages(with_categories=true) %}
@@ -84,6 +86,20 @@
 </section>
 
 <section>
+  <h2>会话隔离 <span class="hint">（可疑终端的上行报文暂存，暂不送往接收器）</span></h2>
+  <p class="hint">隔离只作用于该终端的当前会话：隔离期间收到的上行报文暂存不转发，
+    隔离前已发报文对应的回包仍按原规则下发，其他终端照常转发。每个隔离会话最多暂存
+    {{ q_limits.max_messages }} 条、共 {{ q_limits.max_bytes // 1024 }} KiB，最长
+    {{ q_limits.ttl|int }} 秒，超限报文当场丢弃并计数。会话空闲过期、隔离超时或重启
+    都会清除暂存；放行按接收顺序发往该会话原定接收器，放行中到达的新报文排在暂存队列之后。</p>
+  <table>
+    <thead><tr><th>ID</th><th>客户端</th><th>固定接收器</th><th>隔离状态</th><th>暂存</th>
+      <th>剩余隔离(s)</th><th>已放行</th><th>已丢弃</th><th>操作</th></tr></thead>
+    <tbody id="quarantine"><tr><td colspan="9">加载中…</td></tr></tbody>
+  </table>
+</section>
+
+<section>
   <h2>活动会话 <span class="hint">（每 2 秒自动刷新）</span></h2>
   <table>
     <thead><tr><th>ID</th><th>客户端</th><th>固定接收器</th><th>上游端口</th><th>状态</th><th>空闲(s)</th><th>存活(s)</th></tr></thead>
@@ -101,10 +117,43 @@
 
 <script>
 function esc(s) { const d = document.createElement('div'); d.textContent = s == null ? '' : String(s); return d.innerHTML; }
+function actionBtn(key, action, label, cls) {
+  return `<button class="${cls}" onclick="quarantineAction('${key}','${action}')">${label}</button>`;
+}
+async function quarantineAction(key, action) {
+  const body = new URLSearchParams({key, action});
+  try {
+    const r = await fetch('/api/quarantine', {method: 'POST', body});
+    const j = await r.json();
+    if (!j.ok) alert(j.message);
+  } catch (e) { alert('操作失败：' + e); }
+  refresh();
+}
 async function refresh() {
   try {
     const s = await (await fetch('/api/state')).json();
     document.getElementById('target').textContent = s.target;
+    const held = s.sessions.reduce((n, x) => n + (x.quarantined ? x.q_count : 0), 0);
+    document.getElementById('q-held').textContent = held;
+    document.getElementById('q-released').textContent = s.quarantine_totals.released;
+    document.getElementById('q-discarded').textContent = s.quarantine_totals.discarded;
+    const qs = s.sessions.map(x => {
+      const state = x.quarantined
+        ? `隔离中（剩 ${x.q_remaining}s）` : '正常转发';
+      let ops = '';
+      if (x.quarantined) {
+        ops = actionBtn(x.key, 'release', '放行', '') + ' ' +
+              actionBtn(x.key, 'discard', '丢弃暂存', '');
+      } else {
+        ops = actionBtn(x.key, 'isolate', '隔离', '');
+      }
+      return `<tr><td>${x.id}</td><td>${esc(x.client)}</td><td><b>${esc(x.receiver)}</b></td>` +
+        `<td>${esc(state)}</td><td>${x.q_count} 条 / ${x.q_bytes} B</td>` +
+        `<td>${x.q_remaining ?? ''}</td><td>${x.q_released}</td><td>${x.q_discarded}</td>` +
+        `<td>${ops}</td></tr>`;
+    });
+    document.getElementById('quarantine').innerHTML =
+      qs.join('') || '<tr><td colspan="9">（无活动会话）</td></tr>';
     const ss = s.sessions.map(x =>
       `<tr><td>${x.id}</td><td>${esc(x.client)}</td><td><b>${esc(x.receiver)}</b></td>` +
       `<td>${x.upstream_port ?? ''}</td><td>${esc(x.state)}</td><td>${x.idle}</td><td>${x.age}</td></tr>`);

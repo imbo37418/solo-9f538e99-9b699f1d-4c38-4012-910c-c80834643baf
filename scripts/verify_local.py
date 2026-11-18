@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -41,6 +42,22 @@ def http_post(path, data):
         BASE + path, data=urllib.parse.urlencode(data).encode(), timeout=40
     ) as r:
         return r.status
+
+
+def q_action(action, key):
+    """调用网页隔离操作 API，返回 (ok, message)。"""
+    req = urllib.request.Request(
+        BASE + "/api/quarantine",
+        data=urllib.parse.urlencode({"action": action, "key": key}).encode(),
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=10) as r:
+            body = json.load(r)
+            return body["ok"], body["message"]
+    except urllib.error.HTTPError as e:
+        body = json.load(e)
+        return body["ok"], body["message"]
 
 
 def wait_http_up(timeout=20):
@@ -80,6 +97,30 @@ def log_entries(client=None, direction=None, text=None):
     return out
 
 
+def find_session(client):
+    for s in http_get("/api/state")["sessions"]:
+        if s["client"] == client:
+            return s
+    return None
+
+
+def state_totals():
+    return http_get("/api/state")["quarantine_totals"]
+
+
+def drain(sock, seconds=0.4):
+    """在 seconds 内收集所有可收报文。"""
+    out = []
+    sock.settimeout(0.05)
+    t0 = time.time()
+    while time.time() - t0 < seconds:
+        try:
+            out.append(sock.recv(65535))
+        except socket.timeout:
+            pass
+    return out
+
+
 def start_receiver(name, port, logdir):
     env = dict(os.environ, RECEIVER_NAME=name, LISTEN_PORT=str(port), REPLY_DELAY="0")
     log = open(os.path.join(logdir, f"receiver-{name}.log"), "w")
@@ -87,7 +128,7 @@ def start_receiver(name, port, logdir):
                             stdout=log, stderr=subprocess.STDOUT)
 
 
-def start_proxy(db_path, logdir, tag):
+def start_proxy(db_path, logdir, tag, **extra_env):
     env = dict(
         os.environ,
         UDP_LISTEN_PORT=str(UDP_PORT), HTTP_PORT=str(HTTP_PORT),
@@ -95,6 +136,7 @@ def start_proxy(db_path, logdir, tag):
         RECEIVER_B_HOST="127.0.0.1", RECEIVER_B_PORT="19002",
         SESSION_IDLE_TIMEOUT="5", DB_PATH=db_path,
     )
+    env.update({k: str(v) for k, v in extra_env.items()})
     log = open(os.path.join(logdir, f"proxy-{tag}.log"), "w")
     return subprocess.Popen([sys.executable, PROXY_PY], env=env,
                             stdout=log, stderr=subprocess.STDOUT)
@@ -177,11 +219,218 @@ def main():
               lt and lt["ok"] and lt["reply"] == "webtest1", str(lt))
         check("网页试传显示实际去向为 B", lt and lt["receiver"] == "B", str(lt))
 
-        # 8. 重启：目标保留、会话清空
-        c3 = udp_client()
-        c3.send(b"before-restart")
-        c3.settimeout(3)
-        c3.recv(65535)
+        # 8. 会话隔离：暂存、放行、其他终端照常、旧会话操作被拒
+        print("--- 会话隔离：暂存与放行 ---")
+        cq = udp_client()
+        clientq = f"127.0.0.1:{cq.getsockname()[1]}"
+        # 先用该端口收发一条，确认会话建立并记录原定接收器
+        check("隔离前报文有回包", send_recv(cq, b"pre-iso") == b"pre-iso")
+        time.sleep(0.2)
+        sess = find_session(clientq)
+        check("网页能看到该会话及其 key", bool(sess and sess.get("key")), str(sess))
+        qkey = sess["key"]
+        receiver_before = sess["receiver"]
+        ok, msg = q_action("isolate", qkey)
+        check("隔离当前会话成功", ok, msg)
+
+        # 隔离后发送 3 条：暂存不转发，客户端收不到回包
+        for i in range(3):
+            cq.send(f"held-{i}".encode())
+            time.sleep(0.05)
+        got = drain(cq, 0.6)
+        check("隔离期间上行报文不转发（无回包）",
+              not any(b"held-" in g for g in got), str(got))
+        time.sleep(0.2)
+        sess = find_session(clientq)
+        check("网页显示暂存 3 条", sess and sess["q_count"] == 3
+              and sess["quarantined"], str(sess))
+        check("暂存期间接收器未收到 held 报文",
+              not log_entries(direction="客户端→接收器", text="held-"))
+        # 其他终端照常转发
+        co = udp_client()
+        check("其他终端在隔离期间照常转发", send_recv(co, b"other-ok") == b"other-ok")
+
+        # 隔离前已发出、回包尚未到达的报文：回包仍按原规则送回该客户端
+        print("--- 隔离前已发报文的回包仍照常下发 ---")
+        cr2 = udp_client()
+        clientr2 = f"127.0.0.1:{cr2.getsockname()[1]}"
+        cr2.send(b"DELAY:1:pre-iso-reply")   # 接收器 1 秒后才回包
+        time.sleep(0.15)
+        # 等到会话建立并可被隔离
+        t0 = time.time()
+        rsess = None
+        while time.time() - t0 < 2:
+            rsess = find_session(clientr2)
+            if rsess and rsess["state"] == "open":
+                break
+            time.sleep(0.05)
+        ok, msg = q_action("isolate", rsess["key"])
+        check("有在途回包的会话可被隔离", ok, msg)
+        got = drain(cr2, 1.5)
+        check("隔离前已发报文的回包仍送达", b"DELAY:1:pre-iso-reply" in got, str(got))
+        q_action("discard", rsess["key"])
+
+        # 放行：按接收顺序发往该会话原定接收器
+        ok, msg = q_action("release", qkey)
+        check("放行暂存成功", ok, msg)
+        got = drain(cq, 1.0)
+        check("放行后客户端按序收到 3 条回包",
+              got == [b"held-0", b"held-1", b"held-2"], str(got))
+        time.sleep(0.2)
+        raws = [m for m in log_entries(direction="客户端→接收器", text="held-")]
+        for i, m in enumerate(reversed(raws)):
+            check(f"放行第 {i + 1} 条去向为原定接收器 {receiver_before}",
+                  m["receiver"] == receiver_before, str(m))
+        sess = find_session(clientq)
+        check("放行后暂存清空且解除隔离",
+              sess and not sess["quarantined"] and sess["q_released"] == 3, str(sess))
+
+        # 放行中到达的新报文不得越过暂存队列：暂存 A 后发送 B 再放行，
+        # 接收顺序应为 A 在前（B 不可能出现在 A 之前）。
+        ok, _ = q_action("isolate", qkey)
+        cq.send(b"ord-A")
+        time.sleep(0.05)
+        ok2, _ = q_action("release", qkey)
+        cq.send(b"ord-B")
+        got = drain(cq, 1.0)
+        check("隔离后放行再到达的新报文排在暂存之后",
+              b"ord-A" in got and b"ord-B" in got
+              and got.index(b"ord-A") < got.index(b"ord-B"), str(got))
+
+        # 针对旧会话（已过期）的操作必须拒绝
+        print("--- 会话过期后拒绝旧操作 ---")
+        old_key = qkey
+        time.sleep(6)  # 等待会话空闲过期
+        lost = find_session(clientq)
+        check("会话空闲后从活动列表移除", lost is None, str(lost))
+        ok, msg = q_action("isolate", old_key)
+        check("对已过期会话执行隔离被拒绝", not ok, msg)
+        ok, msg = q_action("release", old_key)
+        check("对已过期会话执行放行被拒绝", not ok, msg)
+        ok, msg = q_action("discard", old_key)
+        check("对已过期会话执行丢弃被拒绝", not ok, msg)
+        # 同一 IP:端口 的新会话拿到新 key，旧暂存不会跟随
+        cq2 = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        cq2.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        old_port = cq.getsockname()[1]
+        cq.close()
+        time.sleep(0.1)
+        cq2.bind(("0.0.0.0", old_port))
+        cq2.connect(("127.0.0.1", UDP_PORT))
+        check("同端口新会话报文有回包", send_recv(cq2, b"fresh") == b"fresh")
+        time.sleep(0.2)
+        nsess = find_session(f"127.0.0.1:{old_port}")
+        check("同 IP:端口 重建的新会话不复用旧 key",
+              nsess and nsess["key"] != old_key, str(nsess))
+        check("新会话没有旧暂存", nsess and nsess["q_count"] == 0
+              and not nsess["quarantined"], str(nsess))
+
+        # 9. 暂存上限：最多 16 条，超额丢弃并计数；丢弃操作
+        print("--- 暂存上限与丢弃 ---")
+        cu = udp_client()
+        clientu = f"127.0.0.1:{cu.getsockname()[1]}"
+        send_recv(cu, b"cap-init")
+        time.sleep(0.1)
+        ukey = find_session(clientu)["key"]
+        q_action("isolate", ukey)
+        before_discarded = state_totals()["discarded"]
+        for i in range(20):
+            cu.send(f"cap-{i:02d}".encode())
+        time.sleep(0.4)
+        usess = find_session(clientu)
+        check("暂存不超过 16 条", usess and usess["q_count"] == 16, str(usess))
+        check("超额报文计入丢弃数（4 条）",
+              state_totals()["discarded"] - before_discarded >= 4,
+              str(state_totals()))
+        ok, msg = q_action("discard", ukey)
+        check("丢弃暂存成功", ok, msg)
+        usess = find_session(clientu)
+        check("丢弃后暂存为空并解除隔离",
+              usess and usess["q_count"] == 0 and not usess["quarantined"], str(usess))
+        check("被丢弃的报文未送往接收器",
+              not log_entries(direction="客户端→接收器", text="cap-0"))
+
+        # 10. 字节上限 16 KiB（用较少的大报文触发）
+        print("--- 字节上限 ---")
+        cb = udp_client()
+        clientb = f"127.0.0.1:{cb.getsockname()[1]}"
+        send_recv(cb, b"byte-init")
+        time.sleep(0.1)
+        bkey = find_session(clientb)["key"]
+        q_action("isolate", bkey)
+        big = b"x" * 6000  # 3 条 = 18000B 超过 16384B，第 3 条应被丢弃
+        for _ in range(3):
+            cb.send(big)
+            time.sleep(0.05)
+        time.sleep(0.3)
+        bsess = find_session(clientb)
+        check("字节上限生效（仅暂存 2 条 12000B）",
+              bsess and bsess["q_count"] == 2 and bsess["q_bytes"] == 12000, str(bsess))
+        q_action("discard", bkey)
+        check("大报文未送往接收器",
+              not log_entries(direction="客户端→接收器", text="xxxxx"))
+
+        # 11. 隔离超时（缩短为 1 秒）：暂存清除、计丢弃，之后恢复转发
+        print("--- 隔离超时（1s）---")
+        proxy.terminate()
+        proxy.wait(timeout=10)
+        proxy = start_proxy(db_path, tmp, "ttl", QUARANTINE_TTL="1")
+        procs.append(proxy)
+        check("短隔离超时代理重启", wait_http_up())
+        ct = udp_client()
+        clientt = f"127.0.0.1:{ct.getsockname()[1]}"
+        check("短超时代理会话正常", send_recv(ct, b"ttl-init") == b"ttl-init")
+        time.sleep(0.1)
+        tkey = find_session(clientt)["key"]
+        q_action("isolate", tkey)
+        before_discarded = state_totals()["discarded"]
+        ct.send(b"ttl-held")
+        time.sleep(0.2)
+        check("隔离期间暂存 1 条", find_session(clientt)["q_count"] == 1)
+        time.sleep(1.3)
+        tsess = find_session(clientt)
+        check("隔离超时后自动解除并清除暂存",
+              tsess and not tsess["quarantined"] and tsess["q_count"] == 0, str(tsess))
+        check("超时清除的暂存计入丢弃",
+              state_totals()["discarded"] - before_discarded >= 1, str(state_totals()))
+        check("超时后新报文恢复转发", send_recv(ct, b"after-ttl") == b"after-ttl")
+        check("超时清除的报文未送往接收器",
+              not log_entries(direction="客户端→接收器", text="ttl-held"))
+
+        # 12. 切换目标后，旧的暂存仍发往会话原定接收器
+        print("--- 切换后放行仍走原接收器 ---")
+        http_post("/switch", {"target": "A"})
+        cs = udp_client()
+        clients = f"127.0.0.1:{cs.getsockname()[1]}"
+        send_recv(cs, b"stay-init")
+        time.sleep(0.1)
+        ssess = find_session(clients)
+        skey, orig_recv = ssess["key"], ssess["receiver"]
+        q_action("isolate", skey)
+        cs.send(b"sticky-held")
+        time.sleep(0.1)
+        http_post("/switch", {"target": "B"})
+        q_action("release", skey)
+        got = drain(cs, 0.8)
+        check("切换目标后放行仍送到原定接收器",
+              b"sticky-held" in got, str(got))
+        time.sleep(0.2)
+        e = log_entries(direction="客户端→接收器", text="sticky-held")
+        check("日志显示放行去向为原定接收器",
+              e and e[0]["receiver"] == orig_recv, str(e))
+        http_post("/switch", {"target": "B"})
+
+        # 13. 重启：暂存清除
+        print("--- 重启清除暂存 ---")
+        cr = udp_client()
+        clientr = f"127.0.0.1:{cr.getsockname()[1]}"
+        send_recv(cr, b"pre-restart-q")
+        time.sleep(0.1)
+        rkey = find_session(clientr)["key"]
+        q_action("isolate", rkey)
+        cr.send(b"restart-held")
+        time.sleep(0.2)
+        check("重启前暂存存在", find_session(clientr)["q_count"] == 1)
         proxy.terminate()
         proxy.wait(timeout=10)
         proxy = start_proxy(db_path, tmp, "run2")
@@ -190,6 +439,14 @@ def main():
         st = http_get("/api/state")
         check("重启后目标保留为 B", st["target"] == "B")
         check("重启后会话已清空", st["sessions"] == [])
+        check("重启后暂存统计清零",
+              st["quarantine_totals"] == {"released": 0, "discarded": 0},
+              str(st["quarantine_totals"]))
+        ok, msg = q_action("release", rkey)
+        check("重启后针对旧会话的放行被拒绝", not ok, msg)
+        check("重启后接收器未收到重启前暂存报文",
+              not log_entries(direction="客户端→接收器", text="restart-held"))
+        c3 = udp_client()
         c3.send(b"after-restart")  # 旧会话若未清空仍在 5 秒空闲窗口内
         c3.settimeout(3)
         c3.recv(65535)
@@ -212,6 +469,52 @@ def main():
         except Exception:
             failed = True
         check("保存失败时切换报错且保留原目标", failed and s.get_target() == "B")
+
+        # 10. 放行发送失败：未发报文仍待处理，不计作已放行（进程内构造）
+        class _DummyStore:
+            def log(self, *a, **k):
+                pass
+
+        class _FailingTransport:
+            def __init__(self):
+                self.sent = []
+
+            def sendto(self, data):
+                if data == b"fail-me":
+                    raise OSError("模拟发送失败")
+                self.sent.append(data)
+
+        ps = proxy_app.ProxyState(_DummyStore())
+        sess = proxy_app.Session(1, ("127.0.0.1", 5555))
+        sess.state = "open"
+        sess.receiver_name = "A"
+        sess.transport = _FailingTransport()
+        ps.sessions[sess.client_addr] = sess
+        with ps.lock:
+            ps._isolate(sess.key)
+            for payload in (b"ok-1", b"fail-me", b"ok-2"):
+                ps._quarantine_accept(sess, payload)
+            ok, msg = ps._release(sess.key)
+        check("放行中途发送失败即报告失败", not ok, msg)
+        check("发送失败前的报文已按序发出",
+              sess.transport.sent == [b"ok-1"], str(sess.transport.sent))
+        check("发送失败的报文仍留在暂存队首",
+              list(sess.quarantine.items) == [b"fail-me", b"ok-2"],
+              str(list(sess.quarantine.items)))
+        check("失败的报文不计入已放行",
+              sess.q_released == 1 and ps.q_released_total == 1,
+              f"{sess.q_released}/{ps.q_released_total}")
+        with ps.lock:
+            # 恢复发送能力后重新放行：剩余报文按原顺序补发
+            sess.transport.sendto = sess.transport.sent.append
+            ok, msg = ps._release(sess.key)
+        check("恢复后再次放行成功", ok, msg)
+        check("剩余报文按原顺序补发",
+              sess.transport.sent == [b"ok-1", b"fail-me", b"ok-2"],
+              str(sess.transport.sent))
+        check("放行完成后解除隔离", sess.quarantine is None)
+        ok, msg = ps._release(sess.key)
+        check("未隔离的会话再次放行被拒绝", not ok, msg)
 
     finally:
         for p in procs:
